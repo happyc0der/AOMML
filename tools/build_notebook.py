@@ -1,15 +1,13 @@
-"""Regenerate Project.ipynb from source.
+"""Write Project.ipynb, without outputs, from the text and code below.
 
-The notebook is the deliverable and can be edited directly in Jupyter; this
-script is how it was scaffolded, kept in the repo so the narrative and the code
-cells can be regenerated from a single reviewable file rather than hand-edited
-as JSON.
+To change the notebook, edit this file and then run both commands:
 
     uv run python tools/build_notebook.py
     uv run jupyter nbconvert --execute --to notebook --inplace Project.ipynb
 """
 
 import json
+from pathlib import Path
 
 C = []
 
@@ -33,45 +31,46 @@ def co(s):
 md(r"""
 # Stochastic Subgradient Descent, with and without Momentum
 
-**Course project — Advanced Optimization Methods for Machine Learning**
+**Course project: Advanced Optimization Methods for Machine Learning**
 
-We implement stochastic subgradient descent (SSGD) and SSGD with heavy-ball momentum, and apply
-them to two deliberately **non-smooth** problems:
+This notebook tests two optimisers written from scratch: stochastic subgradient descent (SSGD) and
+SSGD with momentum. Both are used on problems whose objective has *kinks*, points where the slope
+is not defined:
 
-| Problem | Where the non-smoothness lives |
-|---|---|
-| LASSO regression | the $\ell_1$ penalty $\lambda\lVert w\rVert_1$, non-differentiable at $w_i = 0$ |
-| Multi-layer ReLU network | the ReLU kink at $0$ |
+- **LASSO regression**: linear regression plus a penalty $\lambda\lVert w\rVert_1$ that pushes
+  coefficients towards zero. The kink is at $w_i = 0$.
+- **A ReLU neural network**: the kink is where the input to a ReLU is $0$.
 
-Each is studied on **synthetic data with a known ground truth** (so correctness is checkable
-rather than merely plausible) and then on **real data** (California housing, MNIST).
+We start with made-up data, where the right answer is known, and then move to real data
+(California housing and MNIST).
 
-### The central subtlety
+### The two methods
 
-The subgradient method is **not a descent method**. For a subgradient $g_k \in \partial f(w_k)$,
-$f(w_{k+1})$ may be *larger* than $f(w_k)$ — no matter how small the step. The convergence theory
-is therefore stated for the **running best iterate** $\min_{j\le k} f(w_j)$ or the **averaged
-iterate**, never for $f(w_k)$ itself. Everything below tracks all three, and §3 shows the raw
-iterate visibly rising.
+At a kink there is a whole range of valid slopes. Any one of them is called a **subgradient**, and
+the method simply uses it where gradient descent would use the gradient. *Stochastic* means each
+step looks at a small random batch of rows, not the full dataset.
 
-### Method
-
-$$\text{SSGD:}\quad w_{k+1} = w_k - \alpha_k\, g_k, \qquad g_k \in \partial f_{i_k}(w_k)$$
+$$\text{SSGD:}\quad w_{k+1} = w_k - \alpha_k\, g_k$$
 
 $$\text{Momentum:}\quad v_{k+1} = \beta v_k + g_k, \qquad w_{k+1} = w_k - \alpha_k v_{k+1}$$
 
-with step sizes $\alpha_k = \alpha_0$ (constant), $\alpha_0/\sqrt{k+1}$, or $\alpha_0/(k+1)$.
-For non-smooth convex problems a constant step converges only to a *neighbourhood* of the optimum;
-genuine convergence needs $\alpha_k \to 0$ with $\sum_k \alpha_k = \infty$. §4 demonstrates this
-directly.
+Here $g_k$ is a subgradient on the current batch and $\alpha_k$ is the step size. We try three
+schedules: $\alpha_0$ (constant), $\alpha_0/\sqrt{k+1}$ and $\alpha_0/(k+1)$.
 
-The implementation lives in `src/aomml/` and is covered by 55 tests (`uv run pytest`); this
-notebook is the experimental narrative on top of it.
+### One thing to know first
+
+With subgradients, a step can make the objective *worse*, even when everything works. The theory
+only makes promises about the **best iterate so far** and the **average iterate**, so we track
+those next to the current value.
+
+The code is in `src/aomml/`, and its tests are in `tests/`.
 """)
 
 co(r"""
 %matplotlib inline
 import warnings; warnings.filterwarnings("ignore")
+
+import statistics
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -91,27 +90,25 @@ plt.rcParams.update({"figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.3,
                      "figure.figsize": (11, 4), "axes.spines.top": False,
                      "axes.spines.right": False, "font.size": 10})
 
-# float64 on CPU for LASSO (tight comparison against scikit-learn);
-# float32 on MPS for MNIST. MPS has no float64 kernels, so this is not optional.
+# LASSO runs in float64 on the CPU, for a close comparison with scikit-learn.
+# MNIST runs in float32, on Apple's GPU (MPS) when there is one.
 print("LASSO device:", get_device(dtype=torch.float64), "| MNIST device:", get_device(dtype=torch.float32))
 """)
 
 md(r"""
 ---
-## 1. The objective and its subgradient
+## The objective, and a check of its subgradient
 
 $$f(w, b) = \frac{1}{2n}\lVert Xw + b\mathbf{1} - y\rVert_2^2 + \lambda\lVert w\rVert_1$$
 
-The intercept $b$ is **not** penalised — penalising it would force the response's mean into the
-shrunk coefficients and bias the whole solution toward zero.
+The intercept $b$ is not penalised. If it were, the average of $y$ would be shrunk too.
 
-Before optimising anything, we check the gradient machinery is right. Two things must hold:
+Before optimising anything, we check two things:
 
-1. At a **smooth** point, autograd must agree with the closed form
-   $\nabla f = \tfrac{1}{n}X^\top(Xw + b - y) + \lambda\,\mathrm{sign}(w)$.
-2. At $w = 0$ the objective is **non-smooth**, and any $g$ with
-   $\lvert g_i - [\tfrac1n X^\top(Xw-y)]_i\rvert \le \lambda$ is a legitimate subgradient.
-   PyTorch returns $\mathrm{sign}(0) = 0$, which is a valid selection — we verify rather than assume.
+1. Where $f$ is smooth, autograd should agree with the formula worked out by hand:
+   $\tfrac{1}{n}X^\top(Xw + b - y) + \lambda\,\mathrm{sign}(w)$.
+2. At $w = 0$, any $g$ with $\lvert g_i - [\tfrac1n X^\top(Xw-y)]_i\rvert \le \lambda$ is a valid
+   subgradient. PyTorch picks $\mathrm{sign}(0) = 0$, which should pass this check.
 """)
 
 co(r"""
@@ -137,14 +134,11 @@ print(f"at w = 0: all {valid.numel()} coordinates a valid subgradient? {bool(val
 
 md(r"""
 ---
-## 2. E1 — SSGD vs momentum on synthetic LASSO
+## E1: do we reach the right answer?
 
-Both methods are run against the same problem and compared to the optimum found by
-**scikit-learn's coordinate descent**, an entirely independent solver. Agreement with an external
-reference is the strongest available evidence that the objective, the optimizer and the training
-loop are jointly correct.
-
-We plot the **optimality gap** $f(w_k^{\text{best}}) - f^\star$ on log axes.
+We run both optimisers on the same synthetic LASSO problem and compare them with scikit-learn,
+which solves it with a completely different method (coordinate descent). The left plot shows the
+**gap**: how far the best objective so far is above scikit-learn's optimum $f^\star$.
 """)
 
 co(r"""
@@ -183,53 +177,57 @@ plt.tight_layout(); plt.show()
 
 md(r"""
 ---
-## 3. E2 — the subgradient method is not a descent method
+## E2: the objective goes up on many steps
 
-This is the point most easily mistaken for a bug. Below, the **raw iterate** $f(w_k)$ is plotted
-against the **running best** $\min_{j\le k} f(w_j)$ and the **Polyak-averaged** iterate.
+It is easy to mistake this for a bug. Below we record the objective after every single step and
+compare the current value $f(w_k)$ with the best so far and with the running average of the
+iterates (the *Polyak average*).
 
-$f(w_k)$ oscillates and rises repeatedly. That is not instability and not a defect — it is what
-the subgradient method does. A subgradient is not a descent direction at a non-smooth point, and
-with stochastic sampling each step follows only one $f_{i_k}$. Only the lower envelope and the
-average are guaranteed to improve.
+The current value keeps bouncing up. Part of that is batch noise, because each step only sees 32
+rows. Part of it is the method itself: a subgradient at a kink need not point downhill.
 """)
 
 co(r"""
 model = LinearModel(50)
 h = train(model, loss, data.X, data.y, SSGD(model.parameters(), lr=0.3, schedule="inv_sqrt"),
-          epochs=200, batch_size=32, eval_every=10, seed=0)
+          epochs=200, batch_size=32, eval_every=1, seed=0)
 
 rises = sum(1 for a, b in zip(h.f, h.f[1:]) if b > a)
-print(f"f(w_k) increased on {rises} of {len(h.f) - 1} recorded steps "
-      f"({100 * rises / (len(h.f) - 1):.0f}%) — yet the method still converges.")
+print(f"f(w_k) increased on {rises} of {len(h.f) - 1} steps "
+      f"({100 * rises / (len(h.f) - 1):.0f}%)")
+print(f"gap to the optimum: {h.f[0] - f_star:.3f} at the start, {h.final_best - f_star:.1e} at best")
 
 fig, (ax1, ax2) = plt.subplots(1, 2)
-ax1.plot(h.step, h.f, color="C3", lw=0.8, alpha=0.8, label=r"$f(w_k)$  (raw iterate)")
+ax1.plot(h.step, h.f, color="C3", lw=0.8, alpha=0.8, label=r"$f(w_k)$  (current)")
 ax1.plot(h.step, h.f_best, color="C0", lw=2, label=r"$\min_{j\leq k} f(w_j)$  (best)")
 ax1.plot(h.step, h.f_avg, color="C2", lw=1.5, ls="--", label="Polyak average")
 ax1.axhline(f_star, color="k", ls=":", lw=1, label=r"$f^\star$")
-ax1.set(xlabel="iteration $k$", ylabel="objective", title="E2: raw vs best vs averaged iterate",
+ax1.set(xlabel="iteration $k$", ylabel="objective", title="E2: current, best and average iterate",
         ylim=(f_star - 0.01, np.percentile(h.f, 97)))
 ax1.legend(fontsize=8)
 
 zoom = slice(len(h.step) // 3, len(h.step) // 3 + 60)
 ax2.plot(np.array(h.step)[zoom], np.array(h.f)[zoom], "C3.-", lw=1, ms=4, label=r"$f(w_k)$")
 ax2.plot(np.array(h.step)[zoom], np.array(h.f_best)[zoom], "C0-", lw=2, label="best so far")
-ax2.set(xlabel="iteration $k$", ylabel="objective", title="E2: zoomed — note the upward moves")
+ax2.set(xlabel="iteration $k$", ylabel="objective", title="E2: zoomed in on 60 steps")
 ax2.legend(fontsize=8)
 plt.tight_layout(); plt.show()
 """)
 
 md(r"""
 ---
-## 4. E3 — step size decides whether you converge at all
+## E3: the step size decides whether you converge
 
-The theory: with a **constant** step $\alpha$, SSGD converges only to a neighbourhood of $f^\star$
-whose radius scales with $\alpha$; it then hovers there forever. Convergence requires
-$\alpha_k \to 0$ with $\sum_k \alpha_k = \infty$.
+In theory, a **constant** step only gets you near $f^\star$. After that it hovers at a distance
+that depends on the step size. To actually converge, the steps must shrink to zero, but slowly
+enough that their sum is still infinite.
 
-The test below makes this visible by **quadrupling the iteration budget**. If a schedule has
-stalled in a noise ball, 4× the compute buys nothing.
+To see this, we train for 100 epochs and then for 400. A schedule that is only hovering gains
+nothing from the extra time. We report the *typical gap*, the median of $f(w_k) - f^\star$ over the
+second half of the run. The best value so far would be misleading here, because a longer run always
+gets more lucky draws.
+
+We do this for a small starting step ($\alpha_0 = 0.1$) and a large one ($\alpha_0 = 2.0$).
 """)
 
 co(r"""
@@ -239,71 +237,66 @@ sk_n = Lasso(alpha=0.02, fit_intercept=True, max_iter=200_000, tol=1e-14).fit(no
 f_star_n = float(lasso_objective(torch.tensor(sk_n.coef_), noisy.X, noisy.y, 0.02,
                                  torch.tensor(sk_n.intercept_)))
 
+labels = {"constant": r"$\alpha_0$", "inv_sqrt": r"$\alpha_0/\sqrt{k+1}$", "inv": r"$\alpha_0/(k+1)$"}
+
 plt.figure(figsize=(11, 4))
 ax = plt.subplot(1, 2, 1)
-print(f"{'schedule':<10} {'gap @ 100 ep':>14} {'gap @ 400 ep':>14}   improvement")
-print("-" * 60)
-for i, sched in enumerate(["constant", "inv_sqrt", "inv"]):
-    gaps = {}
-    for ep in (100, 400):
-        m = LinearModel(40)
-        hh = train(m, loss_n, noisy.X, noisy.y, SSGD(m.parameters(), lr=2.0, schedule=sched),
-                   epochs=ep, batch_size=8, eval_every=50, seed=0)
-        gaps[ep] = hh.final_best - f_star_n
-        if ep == 400:
-            ax.semilogy(hh.step, np.array(hh.f_best) - f_star_n, lw=1.6,
-                        label={"constant": r"$\alpha_k=\alpha_0$", "inv_sqrt": r"$\alpha_0/\sqrt{k+1}$",
-                               "inv": r"$\alpha_0/(k+1)$"}[sched], color=f"C{i}")
-    ratio = gaps[100] / gaps[400]
-    verdict = "STALLED — 4x compute gained nothing" if ratio < 1.05 else f"{ratio:.1f}x better"
-    print(f"{sched:<10} {gaps[100]:>14.4e} {gaps[400]:>14.4e}   {verdict}")
+print(f"{'alpha_0':<8} {'schedule':<10} {'typical gap, 100 ep':>20} {'typical gap, 400 ep':>20}")
+print("-" * 61)
+for alpha_0 in (0.1, 2.0):
+    for i, sched in enumerate(labels):
+        gaps = []
+        for ep in (100, 400):
+            m = LinearModel(40)
+            hh = train(m, loss_n, noisy.X, noisy.y, SSGD(m.parameters(), lr=alpha_0, schedule=sched),
+                       epochs=ep, batch_size=8, eval_every=50, seed=0, track_average=False)
+            gap = statistics.median(hh.f[len(hh.f) // 2:]) - f_star_n
+            gaps.append(f"{gap:.2e}" if np.isfinite(hh.f[-1]) else "blew up")
+        print(f"{alpha_0:<8} {sched:<10} {gaps[0]:>20} {gaps[1]:>20}")
+        if alpha_0 == 0.1:
+            ax.semilogy(hh.step, np.array(hh.f) - f_star_n, lw=1.2, label=labels[sched], color=f"C{i}")
+print(f"\ngap at the start (w = 0): {hh.f[0] - f_star_n:.2f}")
 
-ax.set(xlabel="iteration $k$", ylabel=r"$f(w_k^{best}) - f^\star$",
-       title="E3: step-size schedule (large $\\alpha_0 = 2.0$)")
-ax.legend()
+ax.set(xlabel="iteration $k$", ylabel=r"$f(w_k) - f^\star$", title=r"E3: gap over time, $\alpha_0 = 0.1$")
+ax.legend(fontsize=8)
 
 ax2 = plt.subplot(1, 2, 2)
 ks = np.arange(1, 2000)
-for i, (lbl, f) in enumerate([(r"$\alpha_0$", np.ones_like(ks, dtype=float)),
-                              (r"$\alpha_0/\sqrt{k+1}$", 1 / np.sqrt(ks + 1)),
-                              (r"$\alpha_0/(k+1)$", 1 / (ks + 1))]):
-    ax2.loglog(ks, f, label=f"{lbl}   $\\sum={np.sum(f):.0f}$", color=f"C{i}")
-ax2.set(xlabel="iteration $k$", ylabel=r"step multiplier", title=r"E3: schedules and their partial sums")
+for i, (lbl, f) in enumerate(zip(labels.values(),
+                                 [np.ones(len(ks)), 1 / np.sqrt(ks + 1), 1 / (ks + 1)])):
+    ax2.loglog(ks, f, label=f"{lbl}, sum = {f.sum():.0f}", color=f"C{i}")
+ax2.set(xlabel="iteration $k$", ylabel="step size (for $\\alpha_0 = 1$)", title="E3: how fast each schedule shrinks")
 ax2.legend(fontsize=8)
 plt.tight_layout(); plt.show()
 """)
 
 md(r"""
-The constant step is fastest early — and then stops entirely, sitting in its noise ball while both
-decaying schedules walk straight past it. Quadrupling its budget moved its gap by less than
-$10^{-6}$ relative: it is not converging slowly, it has *stopped*.
+With $\alpha_0 = 0.1$ the theory shows up clearly:
 
-Note that $\alpha_0/(k+1)$ came out **ahead** of $\alpha_0/\sqrt{k+1}$ here, which is worth being
-precise about rather than glossing. With a large $\alpha_0 = 2.0$ and a noisy problem
-($\sigma = 0.5$), the dominant error term is the variance of the stochastic subgradient, and the
-faster-decaying schedule suppresses it sooner. The usual caution about $\alpha_0/(k+1)$ is a
-different regime: its partial sums grow only logarithmically, so when the iterate starts far from
-$w^\star$ the total distance it can travel is limited and it stalls short. That failure mode does
-not bite here because $w_0 = 0$ is already close to a sparse solution.
+- **Constant**: hovers about 0.03 above the optimum. Four times the training changes almost nothing.
+- **$\alpha_0/\sqrt{k+1}$**: keeps improving, by about 4x, and ends roughly 900x closer than the
+  constant step.
+- **$\alpha_0/(k+1)$**: the steps shrink so fast that the run gets stuck far from the optimum.
 
-$\alpha_0/\sqrt{k+1}$ remains our default because it is the schedule with the standard
-$O(1/\sqrt{k})$ guarantee and it is far less sensitive to $\alpha_0$ — but "always decay faster"
-would be the wrong lesson to take from this single plot.
+With $\alpha_0 = 2.0$ the constant step is simply too big, and the run blows up. The shrinking
+schedules survive because their steps soon become small. This time $\alpha_0/(k+1)$ does best, since
+it starts with big steps and then quiets the noise fastest.
+
+So $\alpha_0/(k+1)$ can be the best or the worst choice depending on $\alpha_0$, while
+$\alpha_0/\sqrt{k+1}$ works in both cases. That is why it is the default in this project.
 
 ---
-## 5. E4 — momentum, and where it actually helps
+## E4: what momentum really buys you
 
-Heavy-ball momentum earns its keep on **ill-conditioned** problems, where plain gradient steps
-zig-zag across a narrow valley. We use the synthetic generator's `condition_number` control to
-build a problem with $\kappa(X) = 200$ and compare $\beta \in \{0, 0.5, 0.9, 0.99\}$.
+Momentum helps most when a problem is **ill-conditioned**: steep in some directions and nearly flat
+in others. Plain steps then zig-zag across a narrow valley. To isolate this effect, E4 uses a
+simpler problem than the rest of the notebook: no noise, no L1 penalty, and all 300 rows in every
+step. The condition number of $X$ is 200.
 
-**A confound to control for first.** Comparing $\beta$ values at a fixed $\alpha_0$ is not a clean
-experiment. At steady state the buffer accumulates to $v \approx g/(1-\beta)$, so the *effective*
-step is $\alpha_0/(1-\beta)$ — meaning $\beta = 0.99$ silently takes steps $100\times$ larger than
-$\beta = 0$. Any advantage it shows might be nothing more than a bigger step.
-
-So we run it both ways: at fixed $\alpha_0$ (left) and with the **effective step held constant** at
-$\alpha_0/(1-\beta) = 1$ (right).
+There is a trap when comparing values of $\beta$. Momentum adds up past gradients, so in a steady
+state its **effective step** is $\alpha_0/(1-\beta)$. With the same $\alpha_0$, $\beta = 0.99$ takes
+steps 100 times larger than $\beta = 0$. So we compare twice: once with the same $\alpha_0$ (left),
+and once with the same effective step (right).
 """)
 
 co(r"""
@@ -332,62 +325,53 @@ for i, beta in enumerate(betas):
     ax2.semilogy(h_match.step, h_match.f_best, color=f"C{i}", lw=1.6, label=rf"$\beta = {beta}$")
     print(f"{beta:<6} {h_same.final_best:>20.3e} {h_match.final_best:>22.3e}")
 
-print(f"\nspeedup at fixed alpha_0      : {same[0.0] / same[0.99]:>10.3g}x")
-print(f"speedup at matched step size : {matched[0.0] / matched[0.99]:>10.3g}x   <-- the honest number")
+print(f"\nbeta = 0 vs 0.99, same alpha_0       : {same[0.0] / same[0.99]:.3g}x lower")
+print(f"beta = 0 vs 0.99, same effective step : {matched[0.0] / matched[0.99]:.3g}x lower")
 
 ax1.set(xlabel="iteration $k$", ylabel=r"$f(w_k^{best})$",
-        title=r"E4a: fixed $\alpha_0=1$ (effective step $=1/(1-\beta)$)")
+        title=r"E4: same $\alpha_0 = 1$")
 ax2.set(xlabel="iteration $k$", ylabel=r"$f(w_k^{best})$",
-        title=r"E4b: effective step held at $1.0$")
+        title=r"E4: same effective step $= 1$")
 ax1.legend(); ax2.legend()
-plt.tight_layout(); plt.show()
 plt.tight_layout(); plt.show()
 """)
 
 md(r"""
-**The advantage disappears once the step size is matched.** At $\alpha_0/(1-\beta) = 1$ every value
-of $\beta$ lands in the same place. So momentum is *not* intrinsically better per iteration here —
-the dramatic left-hand gap was, to a first approximation, the larger effective step.
+With the same $\alpha_0$, momentum looks hundreds of millions of times better. With the same
+effective step, the difference disappears. So the gain on the left comes from the larger effective
+step.
 
-That is not the end of the story, though, and the next cell is the point of the whole experiment:
-**plain subgradient descent cannot simply take the bigger step.** Above a threshold it diverges,
-while momentum remains stable at effective steps far beyond it.
+Could plain SSGD just take that larger step? For a quadratic problem like this one, theory says a run
+is stable only while $\alpha_0 < 2(1+\beta)/L$, where $L$ is the largest curvature. The next cell
+runs each method just below and just above its own limit.
 """)
 
 co(r"""
-# What is the largest step each method can survive?
-with torch.no_grad():
-    f_at_zero = float(smooth_loss(LinearModel(30), ill.X, ill.y))
-grid = [0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0, 100.0]
+Z = torch.cat([ill.X, torch.ones(len(ill.X), 1, dtype=torch.float64)], dim=1)   # features + intercept
+L = float(torch.linalg.eigvalsh(Z.T @ Z / len(Z))[-1])
 
-print(f"objective at w = 0: {f_at_zero:.3f}   (a run is 'diverged' if it never improves on this)\n")
-print(f"{'beta':<6} {'largest stable alpha_0':>24} {'-> effective step':>20}")
-print("-" * 54)
-for beta in [0.0, 0.5, 0.9, 0.99]:
-    stable = []
-    for lr in grid:
-        v = run_beta(beta, lr, epochs=300).final_best
-        if np.isfinite(v) and v < f_at_zero:
-            stable.append(lr)
-    if stable:
-        top = max(stable)
-        print(f"{beta:<6} {top:>24.1f} {top / (1 - beta):>20.1f}")
-    else:
-        print(f"{beta:<6} {'none in grid':>24} {'-':>20}")
+print(f"{'beta':<6} {'limit on alpha_0':>17} {'effective step':>15} {'best f at 98%':>15} {'at 102%':>10}")
+print("-" * 67)
+for beta in betas:
+    limit = 2 * (1 + beta) / L
+    below, above = run_beta(beta, 0.98 * limit), run_beta(beta, 1.02 * limit)
+    outcome = "stable" if above.f[-1] < above.f[0] else "blew up"
+    print(f"{beta:<6} {limit:>17.2f} {limit / (1 - beta):>15.1f} {below.final_best:>15.1e} {outcome:>10}")
 """)
 
 md(r"""
-This is the real mechanism. Plain SSGD is capped by the curvature of the worst-conditioned
-direction: exceed that step and it oscillates and diverges. Momentum damps exactly those
-oscillations, so it stays stable at effective steps an order of magnitude larger, and it is *that*
-which buys the orders-of-magnitude improvement — not a better per-iteration update at equal step.
+The limits are where the theory puts them. Plain SSGD blows up just above a step of 1.9. With
+$\beta = 0.99$, $\alpha_0$ can go up to about 3.8, which is an effective step of about 378.
 
-It is also the honest form of the classical result. Heavy-ball improves the condition-number
-dependence of the convergence rate from $\kappa$ to $\sqrt{\kappa}$, and it does so by enabling a
-larger stable step, not by making each step individually smarter.
+With each method at 98% of its own limit, momentum still ends tens of millions of times lower. So its
+advantage on this problem is real, and it comes from staying stable at a much larger effective
+step. This matches the classic result that momentum improves the dependence on the condition
+number from $\kappa$ to $\sqrt{\kappa}$.
 
----
-## 5b. The two momentum formulations
+### Side note: two ways to write momentum
+
+The **buffer** form is $v \leftarrow \beta v + g,\; w \leftarrow w - \alpha_k v$. Polyak's original
+**difference** form is $w \leftarrow w - \alpha_k g + \beta(w_k - w_{k-1})$.
 """)
 
 co(r"""
@@ -400,38 +384,27 @@ for sched, ls in [("constant", "-"), ("inv_sqrt", "--")]:
                    SSGDMomentum(m.parameters(), lr=1.0, beta=0.9, schedule=sched, variant=variant),
                    epochs=1500, batch_size=300, eval_every=25, seed=0)
         ax.semilogy(hh.step, hh.f_best, ls, color=c, lw=1.5, label=f"{variant}, {sched}")
-ax.set(xlabel="iteration $k$", ylabel=r"$f(w_k^{best})$", title="buffer vs difference form")
+ax.set(xlabel="iteration $k$", ylabel=r"$f(w_k^{best})$", title="Buffer and difference form")
 ax.legend(fontsize=8)
 plt.tight_layout(); plt.show()
 """)
 
 md(r"""
-The **buffer** form $v \leftarrow \beta v + g,\; w \leftarrow w - \alpha_k v$ and Polyak's
-**difference** form $w \leftarrow w - \alpha_k g + \beta(w_k - w_{k-1})$ are *algebraically
-identical* when $\alpha$ is constant — telescoping gives $w_k - w_{k-1} = -\alpha v_k$, so the two
-solid curves coincide exactly.
-
-Once $\alpha_k$ decays they separate (dashed), because the buffer form rescales the entire
-accumulated history by the *current* $\alpha_k$, while the difference form leaves the previous
-displacement at the scale it was originally taken with. Since decaying steps are exactly what
-non-smooth convergence requires, this distinction is live here rather than academic.
+With a constant step the two forms are the same method, so the solid curves lie on top of each other.
+With a shrinking step they differ (dashed curves). The buffer form rescales all past gradients by
+the current $\alpha_k$, while the difference form keeps the last move at its original size.
 
 ---
-## 6. E5 — sparsity and the regularisation path
+## E5: how sparse is the solution?
 
-Sweeping $\lambda$ traces the trade-off between fit and sparsity.
-
-One honest caveat, visible in the numbers below: **plain subgradient descent does not produce
-exact zeros.** Coordinate descent and proximal methods (ISTA/FISTA) land coefficients exactly on
-zero because they apply a soft-threshold; a subgradient step merely pushes toward zero and
-overshoots past it. So the recovered support must be *thresholded*, and will generally be slightly
-larger than the true one. This is a property of the method, not a defect in the implementation —
-and it is a good argument for proximal methods when exact sparsity is the goal.
+A larger $\lambda$ pushes more coefficients towards zero. scikit-learn sets them to *exactly* zero.
+Subgradient descent does not: each step pushes a coefficient towards zero and then overshoots. So we
+count a coefficient as "found" when its size is above a cut-off of 0.01.
 """)
 
 co(r"""
 lams = np.logspace(-3, -0.3, 10)
-nnz_ours, nnz_sk, recovered_all, exact_zeros = [], [], [], []
+nnz_ours, nnz_sk, found_all, found_exactly, exact_zeros = [], [], [], [], []
 for lm in lams:
     m = LinearModel(50)
     train(m, lambda mm, Xb, yb: lasso_objective(mm.weight, Xb, yb, float(lm), mm.bias),
@@ -443,17 +416,21 @@ for lm in lams:
     sk_i = Lasso(alpha=float(lm), fit_intercept=True, max_iter=100_000, tol=1e-12).fit(data.X.numpy(), data.y.numpy())
     nnz_sk.append(int((np.abs(sk_i.coef_) > 1e-8).sum()))
     recovered = set(torch.nonzero(w_hat.abs() > 1e-2).flatten().tolist())
-    recovered_all.append(set(data.support.tolist()) <= recovered)
+    truth = set(data.support.tolist())
+    found_all.append(truth <= recovered)
+    found_exactly.append(truth == recovered)
 
-print(f"coefficients set *exactly* to zero by SSGD, across all {len(lams)} lambdas: "
-      f"{max(exact_zeros)} of 50   (scikit-learn, for comparison: up to {50 - min(nnz_sk)})")
-print(f"true support recovered at {sum(recovered_all)}/{len(lams)} of the tested lambdas")
+print("coefficients found at each lambda:", nnz_ours)
+print(f"all five true features found at {sum(found_all)} of {len(lams)} lambdas, "
+      f"and exactly those five at {sum(found_exactly)}")
+print(f"most coefficients set to exactly zero: SSGD {max(exact_zeros)} of 50, "
+      f"scikit-learn {50 - min(nnz_sk)} of 50")
 
 fig, (ax1, ax2) = plt.subplots(1, 2)
 ax1.semilogx(lams, nnz_ours, "C0o-", label="SSGD (threshold $10^{-2}$)")
 ax1.semilogx(lams, nnz_sk, "C7s--", label="scikit-learn (exact zeros)")
 ax1.axhline(data.support.numel(), color="r", ls=":", label=f"true = {data.support.numel()}")
-ax1.set(xlabel=r"$\lambda$", ylabel="non-zero coefficients", title="E5: regularisation path")
+ax1.set(xlabel=r"$\lambda$", ylabel="non-zero coefficients", title="E5: how many coefficients are kept")
 ax1.legend(fontsize=8)
 
 m = LinearModel(50)
@@ -469,26 +446,23 @@ plt.tight_layout(); plt.show()
 """)
 
 md(r"""
-The magnitude plot explains why thresholding works despite the absence of exact zeros: there is a
-clean multi-order-of-magnitude gap between the five genuine coefficients and the rest, which sit
-near — but not at — zero.
+Only five features truly matter here. We find all five at every $\lambda$, but at the smallest values
+of $\lambda$ some extra ones pass the cut-off as well.
+
+The right plot shows why a cut-off works. At $\lambda = 0.02$ there is a wide gap between the five
+real coefficients and the rest, which sit close to zero without reaching it.
 
 ---
-## 7. E6 — real data, and why standardisation is not optional
+## E6: real data needs scaling first
 
-The original notebook loaded Boston housing over HTTP and never scaled the features. Two problems:
-
-1. **That URL now returns HTTP 403**, so the original cell cannot run at all. We use California
-   housing (the canonical replacement — Boston was removed from scikit-learn in 1.2 over its `B`
-   feature), cached locally so reruns need no network.
-2. Its features span radically different scales. Below we run **identical** optimisers on raw and
-   standardised features to show what unscaled data does to a subgradient method.
+Next is California housing: predict house values from eight features. The repo includes a copy of
+the data, so this needs no download. The features have very different scales, so we run the same
+optimiser on the raw features and on *standardised* ones (mean 0, standard deviation 1).
 """)
 
 co(r"""
 Xc, yc, names = load_california_housing(n_samples=4000)
-# Shuffled split: California housing is stored in geographic order, so slicing it
-# would train on one region and test on another (mean latitude shifts by ~1.9 degrees).
+# The rows are stored by location, so the split has to be shuffled.
 Xtr_raw, Xte_raw, ytr, yte = train_test_split(Xc, yc, test_size=0.2, seed=42)
 print(f"split: {len(Xtr_raw)} train / {len(Xte_raw)} test   "
       f"(mean latitude {Xtr_raw[:, 6].mean():.2f} vs {Xte_raw[:, 6].mean():.2f})")
@@ -496,50 +470,45 @@ print(f"split: {len(Xtr_raw)} train / {len(Xte_raw)} test   "
 print("feature standard deviations (raw):")
 for nm, s in zip(names, Xtr_raw.std(0)):
     print(f"   {nm:<12} {s:10.3f}")
-print(f"\n-> spread of {Xtr_raw.std(0).max() / Xtr_raw.std(0).min():.0f}x between largest and smallest\n")
+print(f"\nthe largest is {Xtr_raw.std(0).max() / Xtr_raw.std(0).min():.0f}x the smallest\n")
 
-scaler = Standardizer().fit(Xtr_raw)          # fitted on TRAIN only — no leakage
+scaler = Standardizer().fit(Xtr_raw)          # fitted on the training rows only
 Xtr_std, Xte_std = scaler.transform(Xtr_raw), scaler.transform(Xte_raw)
 
 lam_c = 0.01
 loss_c = lambda m, Xb, yb: lasso_objective(m.weight, Xb, yb, lam_c, m.bias)
 for label, (A, B) in [("raw features", (Xtr_raw, Xte_raw)), ("standardised", (Xtr_std, Xte_std))]:
     m = LinearModel(8)
-    hh = train(m, loss_c, A, ytr, SSGD(m.parameters(), lr=0.05, schedule="inv_sqrt"),
-               epochs=30, batch_size=64, eval_every=100, seed=0)
+    hh = train(m, loss_c, A, ytr, SSGD(m.parameters(), lr=0.2, schedule="inv_sqrt"),
+               epochs=300, batch_size=64, eval_every=100, seed=0, track_average=False)
     with torch.no_grad():
         rmse = float(((m(B) - yte) ** 2).mean().sqrt())
-    ok = bool(torch.isfinite(m.weight).all())
-    print(f"{label:<14} f_best = {hh.final_best:>12.4g}   test RMSE = {rmse:>10.4g}   weights finite: {ok}")
+    print(f"{label:<14} final objective = {hh.f[-1]:>7.4f}   test RMSE = {rmse:>7.4f}")
 
 sk_c = Lasso(alpha=lam_c, fit_intercept=True, max_iter=100_000).fit(Xtr_std.numpy(), ytr.numpy())
-print(f"{'scikit-learn':<14} {'':>21}   test RMSE = {np.sqrt(((sk_c.predict(Xte_std.numpy()) - yte.numpy())**2).mean()):>10.4g}")
+f_star_c = float(lasso_objective(torch.tensor(sk_c.coef_), Xtr_std, ytr, lam_c, torch.tensor(sk_c.intercept_)))
+rmse = np.sqrt(((sk_c.predict(Xte_std.numpy()) - yte.numpy()) ** 2).mean())
+print(f"{'scikit-learn':<14} final objective = {f_star_c:>7.4f}   test RMSE = {rmse:>7.4f}")
 """)
 
 md(r"""
-Unscaled, the iterates diverge to **NaN** — the largest-scale feature produces gradient components
-thousands of times bigger than the smallest, so any step size that moves one coordinate usefully
-blows up another. Standardised, the same optimiser matches scikit-learn's test RMSE.
-
-This is the single most consequential defect in the original notebook: it would have failed
-silently in the sense that the cause (missing preprocessing) is nowhere near the symptom (NaNs
-from the optimiser).
+On the raw features the run blows up to **NaN**. The largest feature produces gradients thousands of
+times bigger than the smallest one, so no single step size suits both. On standardised features the
+same optimiser gets almost the same test error as scikit-learn.
 
 ---
-## 8. E7 — a multi-layer ReLU network on MNIST
+## E7: a ReLU network on MNIST
 
-ReLU is non-differentiable at $0$, so a network built from it defines a genuinely non-smooth
-objective and the subgradient method applies directly rather than as an approximation. We train a
-$784 \to 128 \to 10$ network with both optimisers.
+Finally, a small neural network ($784 \to 128 \to 10$) that recognises handwritten digits. After the
+lesson from E4 we give both optimisers the same effective step: $1.0$ for SSGD, and
+$0.1/(1-0.9) = 1.0$ for momentum.
 """)
 
 co(r"""
 device = get_device(dtype=torch.float32)
 mnist = load_mnist()
 
-# Hold out a validation split from the training set. The test set is read exactly
-# once, at the end -- using it to compare optimisers would make the reported
-# number an optimistic estimate of generalisation rather than an honest one.
+# Validation accuracy decides which optimiser we pick. Test accuracy is shown for both.
 X_all, y_all = mnist["X_train"].to(device), mnist["y_train"].to(device)
 Xtr_m, Xval_m, ytr_m, yval_m = train_test_split(X_all, y_all, test_size=0.1, seed=42)
 Xte_m, yte_m = mnist["X_test"].to(device), mnist["y_test"].to(device)
@@ -553,7 +522,7 @@ plt.figure(figsize=(11, 4))
 ax = plt.subplot(1, 2, 1)
 results, nets = {}, {}
 for i, (label, make_opt) in enumerate([
-    ("SSGD",            lambda p: SSGD(p, lr=0.5, schedule="inv_sqrt")),
+    ("SSGD",            lambda p: SSGD(p, lr=1.0, schedule="inv_sqrt")),
     ("SSGD + momentum", lambda p: SSGDMomentum(p, lr=0.1, beta=0.9, schedule="inv_sqrt")),
 ]):
     seed_everything(0)
@@ -566,7 +535,7 @@ for i, (label, make_opt) in enumerate([
     nets[label] = net
     ax.plot(hh.step, hh.f, color=f"C{i}", alpha=0.35, lw=0.7)
     ax.plot(hh.step, hh.f_best, color=f"C{i}", lw=1.8, label=label)
-ax.set(xlabel="iteration $k$", ylabel="cross-entropy", title="E7: MNIST training (faint = raw iterate)")
+ax.set(xlabel="iteration $k$", ylabel="cross-entropy", title="E7: training loss (faint = current, bold = best so far)")
 ax.legend()
 
 ax2 = plt.subplot(1, 2, 2)
@@ -583,46 +552,34 @@ print("-" * 42)
 for l in labels:
     print(f"{l:<16} {results[l][0]:>8.4f} {results[l][1]:>8.4f} {results[l][2]:>8.4f}")
 best = max(labels, key=lambda l: results[l][1])
-print(f"\nselected on validation accuracy: {best}  "
+print(f"\npicked on validation accuracy: {best}  "
       f"(val {results[best][1]:.4f} -> test {results[best][2]:.4f})")
 plt.tight_layout(); plt.show()
 """)
 
 md(r"""
+With the effective steps matched, the two optimisers end up about level. This is one run with one
+random seed, so do not read much into the small difference.
+
 ---
-## 9. Conclusions
+## What we learned
 
-**On the methods**
+1. **The implementation gives the right answers.** Autograd agrees with the hand-derived subgradient,
+   and on LASSO both optimisers land very close to scikit-learn's solution.
+2. **A rising objective is normal.** In E2 it went up on about a third of the steps, and the run still
+   converged. Track the best or average iterate, not just the current one.
+3. **Shrink the step size.** A constant step hovers near the optimum, or blows up if it is too large.
+   $\alpha_0/\sqrt{k+1}$ was the most reliable schedule.
+4. **Momentum helps because it allows larger effective steps.** At the same effective step it made no
+   real difference, in E4 or on MNIST.
+5. **Subgradient descent does not give exact zeros.** If you need them, use a proximal method such as
+   ISTA or FISTA. That would be a natural next step for this project.
 
-1. **Correctness is anchored externally.** SSGD reaches scikit-learn's LASSO optimum to within
-   $10^{-3}$ with matching coefficients, and recovers the true support of the synthetic problem.
-   Autograd's subgradient matches the closed form to $10^{-12}$, and is verified to be a *valid*
-   element of the subdifferential at the non-smooth point $w = 0$.
-2. **Not a descent method.** $f(w_k)$ rose on **44%** of recorded iterations while the method
-   converged perfectly well. Tracking only the raw iterate would make a correct implementation
-   look broken.
-3. **Step size is the whole game.** A constant step stalls in a noise ball — quadrupling the budget
-   changed its optimality gap by less than $10^{-6}$ relative, while both decaying schedules
-   improved by 4–18x over the same interval and ended four orders of magnitude closer to
-   $f^\star$. Which decay rate wins is problem-dependent (see §4).
-4. **Momentum's benefit is a stability effect, not a per-step one.** At a *matched* effective step
-   size every $\beta$ performs identically on $\kappa(X)=200$; the orders-of-magnitude gap appears
-   only because plain SSGD diverges above a step that momentum tolerates comfortably. Comparing
-   $\beta$ values at fixed $\alpha_0$ — the obvious experiment — measures the step size, not the
-   momentum, and would have overstated the result by eight orders of magnitude.
-5. **Subgradient descent does not produce exact sparsity.** Coefficients approach zero without
-   reaching it, so support recovery needs thresholding. Proximal methods (ISTA/FISTA) are the
-   right tool when exact zeros matter — a natural extension of this project.
-
-**On the two momentum formulations.** The buffer and difference forms coincide exactly under a
-constant step but diverge under a decaying one. Since non-smooth convergence *requires* a decaying
-step, which formulation you implement is a real choice here, not a notational one.
-
-**Reproducing this notebook**
+To run everything again:
 
 ```
 uv sync --group dev
-uv run pytest                # 55 tests
+uv run pytest
 uv run jupyter nbconvert --execute --to notebook --inplace Project.ipynb
 ```
 """)
@@ -645,9 +602,10 @@ nb = {
     "nbformat_minor": 5,
 }
 
-for c in nb["cells"]:
+for i, c in enumerate(nb["cells"]):
+    c["id"] = f"cell-{i}"
     c["source"] = [line + "\n" for line in c["source"][:-1]] + [c["source"][-1]]
 
-with open("Project.ipynb", "w") as f:
+with open(Path(__file__).resolve().parents[1] / "Project.ipynb", "w") as f:
     json.dump(nb, f, indent=1)
 print(f"wrote Project.ipynb: {len(C)} cells ({sum(1 for c in C if c['cell_type'] == 'code')} code)")

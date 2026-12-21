@@ -2,6 +2,8 @@
 name = "aomml"
 version = "0.1.0"
 description = "Stochastic subgradient descent and SSGD with momentum, applied to LASSO and a ReLU network"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch>=2.4",
@@ -19,6 +21,16 @@ dev = [
     "ipykernel>=6.29",
     "ruff>=0.6",
 ]
+
+# The code never uses CUDA. On Linux the default torch package pulls in several GB
+# of GPU libraries, so uv takes the CPU build there instead.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [build-system]
 requires = ["hatchling"]

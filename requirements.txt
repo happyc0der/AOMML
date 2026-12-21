@@ -1,9 +1,8 @@
-# Runtime dependencies. Prefer `uv sync` (uses uv.lock for exact pins);
-# this file is the pip fallback.
+# What the package needs, for people using pip. Needs Python 3.12.
+# `uv sync` is the better route: it installs the exact versions from uv.lock.
 #
-# Requires Python 3.12.
-# Versions below are the minimums; the versions this project was verified
-# against are noted alongside.
+# On Linux, get the small CPU build of torch first:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
 
 torch>=2.4            # verified with 2.14.0
 numpy>=1.26           # verified with 2.5.3

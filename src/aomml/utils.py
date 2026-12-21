@@ -1,14 +1,4 @@
-"""Reproducibility, device selection, and feature scaling.
-
-Fixes three defects carried over from the original notebook:
-  * seeds were set for ``random``/``numpy`` but never for ``torch``, so anything
-    involving network initialisation was not actually reproducible;
-  * ``.cuda()`` was hardcoded, which is a hard crash on any machine without an
-    NVIDIA device;
-  * features were never standardised, which for a dataset like Boston (scales
-    spanning ~0.4 to ~700) makes subgradient descent diverge and makes a single
-    penalty ``lambda`` meaningless across coordinates.
-"""
+"""Random seeds, device choice, and feature scaling."""
 
 from __future__ import annotations
 
@@ -21,11 +11,7 @@ __all__ = ["seed_everything", "get_device", "Standardizer"]
 
 
 def seed_everything(seed: int = 42) -> None:
-    """Seed every RNG this project draws from.
-
-    The original notebook seeded ``random`` and ``numpy`` only, so torch's
-    parameter initialisation stayed random run to run.
-    """
+    """Seed ``random``, ``numpy`` and ``torch``."""
     random.seed(seed)
     # Legacy global seed on purpose: scikit-learn and other libraries here still
     # draw from numpy's global RNG, so a Generator would not cover them.
@@ -36,19 +22,16 @@ def seed_everything(seed: int = 42) -> None:
 
 
 def get_device(prefer: str = "auto", dtype: torch.dtype = torch.float32) -> torch.device:
-    """Pick a device, respecting what the requested dtype can actually run on.
+    """Pick a device that can run the requested dtype.
 
-    ``prefer="auto"`` selects MPS when available, otherwise CPU. float64 is not
-    supported by the MPS backend, so a float64 request always resolves to CPU --
-    this is what lets the LASSO experiments run in double precision and be
-    compared against scikit-learn at a tight tolerance.
+    ``prefer="auto"`` uses Apple's GPU backend (MPS) when there is one, otherwise the
+    CPU. MPS cannot do float64, so a float64 request always gets the CPU. The LASSO
+    experiments need float64 to compare closely with scikit-learn.
     """
     if prefer not in {"auto", "cpu", "mps"}:
         raise ValueError(f"unknown device preference {prefer!r}")
 
     if dtype == torch.float64:
-        # MPS has no float64 kernels; silently running float32 here would break
-        # the tolerance of the sklearn comparison tests.
         return torch.device("cpu")
 
     if prefer == "cpu":
@@ -66,8 +49,8 @@ def get_device(prefer: str = "auto", dtype: torch.dtype = torch.float32) -> torc
 class Standardizer:
     """Zero-mean unit-variance scaling, fitted on training data only.
 
-    ``transform`` refuses to run before ``fit``, so applying test data with test
-    statistics -- the usual silent leakage bug -- cannot happen by accident.
+    Fit it on the training split, then ``transform`` both splits with it. Calling
+    ``transform`` before ``fit`` raises an error.
     """
 
     def __init__(self, eps: float = 1e-12) -> None:

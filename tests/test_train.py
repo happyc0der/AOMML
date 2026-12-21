@@ -62,8 +62,7 @@ def test_steps_to_reach_finds_first_crossing():
 
 
 def test_steps_to_reach_returns_none_when_never_reached():
-    """A run that never hits the target must report None, not the last step --
-    this is what makes the constant-step 'never converges' result readable."""
+    """A run that never hits the target must report None, not the last step."""
     h = History(step=[0, 10], f=[9.0, 5.0], f_best=[9.0, 5.0])
     assert h.steps_to_reach(0.001) is None
 
@@ -80,26 +79,27 @@ def test_polyak_average_differs_from_raw_iterate():
 
 
 def test_training_restores_parameters_after_averaged_evaluation():
-    """Evaluating at the averaged iterate must not disturb the live model."""
+    """Evaluating at the averaged iterate must not change where training ends up."""
     data = make_sparse_regression(n=80, d=10, k=2, seed=4)
     loss = lambda m, Xb, yb: lasso_objective(m.weight, Xb, yb, 0.02, m.bias)  # noqa: E731
-    model = LinearModel(10)
-    train(
-        model,
-        loss,
-        data.X,
-        data.y,
-        SSGD(model.parameters(), lr=0.1),
-        epochs=10,
-        batch_size=16,
-        eval_every=1,
-        seed=0,
-    )
-    after = model.weight.detach().clone()
-    # Re-evaluating must be a pure read.
-    with torch.no_grad():
-        loss(model, data.X, data.y)
-    assert torch.equal(model.weight.detach(), after)
+
+    def final_weights(track_average):
+        model = LinearModel(10)
+        train(
+            model,
+            loss,
+            data.X,
+            data.y,
+            SSGD(model.parameters(), lr=0.1),
+            epochs=10,
+            batch_size=16,
+            eval_every=1,
+            seed=0,
+            track_average=track_average,
+        )
+        return model.weight.detach()
+
+    assert torch.equal(final_weights(True), final_weights(False))
 
 
 def test_evaluate_accuracy_on_known_predictions():

@@ -20,9 +20,7 @@ class LinearModel(nn.Module):
         dtype: torch.dtype = torch.float64,
     ) -> None:
         super().__init__()
-        # Zero init: the subgradient method's behaviour at exactly w = 0 is
-        # precisely the non-smooth case this project is about, so starting there
-        # exercises it from step one.
+        # Start at w = 0, right on the kink of the L1 penalty.
         self.weight = nn.Parameter(torch.zeros(n_features, dtype=dtype))
         self.bias = nn.Parameter(torch.zeros((), dtype=dtype)) if fit_intercept else None
 
@@ -34,9 +32,7 @@ class LinearModel(nn.Module):
 class ReLUMLP(nn.Module):
     """Fully-connected ReLU network.
 
-    ReLU is non-differentiable at zero, so this is not merely a convenience --
-    it is a genuinely non-smooth objective, which is why the subgradient method
-    is the right tool for it rather than an approximation.
+    ReLU has a kink at zero, so the training loss is not smooth.
     """
 
     def __init__(

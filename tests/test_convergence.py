@@ -1,9 +1,11 @@
-"""Does it actually solve the problem? These are the load-bearing tests.
+"""Do the optimisers solve the problem?
 
-Correctness here is anchored to two external references: scikit-learn's
-coordinate descent (an independent solver for the same objective) and the known
-ground-truth ``w_true`` baked into the synthetic data.
+Two references give the right answer: scikit-learn's LASSO solver, and the true
+coefficients behind the synthetic data.
 """
+
+import math
+import statistics
 
 import pytest
 import torch
@@ -17,11 +19,7 @@ from aomml.train import train
 
 
 def test_lasso_matches_sklearn(synth, lam, lasso_loss):
-    """SSGD must reach the same optimum an independent solver finds.
-
-    This is the single strongest piece of evidence that the optimizer, the
-    objective and the training loop are all correct together.
-    """
+    """SSGD must reach the same optimum scikit-learn finds."""
     w_sk, _, f_star = sklearn_reference(synth, lam)
 
     model = LinearModel(synth.X.shape[1])
@@ -62,12 +60,10 @@ def test_momentum_matches_sklearn(synth, lam, lasso_loss):
 
 
 def test_support_recovery(synth, lam, lasso_loss):
-    """Every truly non-zero coefficient must be recovered.
+    """Every truly non-zero coefficient must be found.
 
-    Note the asymmetry: plain subgradient descent does *not* drive coefficients
-    to exact zero the way coordinate descent or a proximal method does, so the
-    recovered support is thresholded and may be slightly larger than the truth.
-    That is a property of the method, not a bug.
+    Subgradient descent does not set coefficients to exactly zero, so we use a
+    cut-off, and a few extra coefficients may pass it.
     """
     model = LinearModel(synth.X.shape[1])
     train(
@@ -90,40 +86,42 @@ def test_support_recovery(synth, lam, lasso_loss):
 
 
 def test_diminishing_step_beats_constant_step():
-    """A constant step converges only to a *neighbourhood* of the optimum.
+    """A constant step only reaches a neighbourhood of the optimum.
 
-    Evidence: quadrupling the iteration budget must not improve the constant-step
-    run (it has stalled at the noise floor), while the 1/sqrt(k) run keeps
-    descending. This is the central theoretical claim of the project.
+    Four times the training must leave the constant-step run hovering at the same
+    distance, while the 1/sqrt(k) run keeps getting closer. We compare the median
+    gap over the second half of each run: the best iterate would keep creeping down
+    just because a longer run gets more lucky draws.
     """
     data = make_sparse_regression(n=200, d=40, k=5, noise_std=0.5, seed=3)
     lam = 0.02
     loss = lambda m, Xb, yb: lasso_objective(m.weight, Xb, yb, lam, m.bias)  # noqa: E731
     _, _, f_star = sklearn_reference(data, lam)
 
-    def gap(schedule, epochs):
+    def typical_gap(schedule, epochs):
         model = LinearModel(40)
         h = train(
             model,
             loss,
             data.X,
             data.y,
-            SSGD(model.parameters(), lr=2.0, schedule=schedule),
+            SSGD(model.parameters(), lr=0.1, schedule=schedule),
             epochs=epochs,
             batch_size=8,
             eval_every=50,
             seed=0,
         )
-        return h.final_best - f_star
+        gap = statistics.median(h.f[len(h.f) // 2 :]) - f_star
+        # A run that blew up would also "stop improving", so rule that out first.
+        assert math.isfinite(h.f[-1]), "diverged"
+        assert gap < (h.f[0] - f_star) / 10, "never got close to the optimum"
+        return gap
 
-    const_short, const_long = gap("constant", 100), gap("constant", 400)
-    decay_short, decay_long = gap("inv_sqrt", 100), gap("inv_sqrt", 400)
+    const_short, const_long = typical_gap("constant", 100), typical_gap("constant", 400)
+    decay_short, decay_long = typical_gap("inv_sqrt", 100), typical_gap("inv_sqrt", 400)
 
-    # The constant step has stalled: 4x the budget buys nothing.
-    assert const_long == pytest.approx(const_short, rel=1e-6)
-    # The diminishing step is still making progress.
+    assert const_long == pytest.approx(const_short, rel=0.25)
     assert decay_long < decay_short / 2
-    # And ends orders of magnitude closer to the true optimum.
     assert decay_long < const_long / 100
 
 
@@ -153,9 +151,8 @@ def _ill_conditioned_run(beta, lr, epochs=3000):
 def test_momentum_wins_at_fixed_learning_rate():
     """At a fixed alpha_0, higher beta reaches a far lower objective.
 
-    True, but *not* a controlled comparison -- see the next two tests. The
-    effective step is alpha_0/(1-beta), so beta=0.99 is silently taking steps
-    100x larger. This test exists to pin the observation, not to explain it.
+    The effective step is alpha_0/(1-beta), so beta=0.99 takes steps 100x larger
+    here. The next two tests separate that from the momentum itself.
     """
     plain = _ill_conditioned_run(0.0, 1.0).final_best
     mom = _ill_conditioned_run(0.99, 1.0).final_best
@@ -163,12 +160,7 @@ def test_momentum_wins_at_fixed_learning_rate():
 
 
 def test_momentum_advantage_vanishes_at_matched_effective_step():
-    """Control for the step size and the per-iteration advantage disappears.
-
-    With alpha_0 = 1 - beta, every beta takes the same effective step, and every
-    beta lands in essentially the same place. Momentum is not a better update at
-    equal step length.
-    """
+    """With alpha_0 = 1 - beta the effective steps match, and so do the results."""
     plain = _ill_conditioned_run(0.0, 1.0).final_best
     mom = _ill_conditioned_run(0.99, 0.01).final_best
     assert 0.5 < mom / plain < 2.0, (
@@ -177,12 +169,9 @@ def test_momentum_advantage_vanishes_at_matched_effective_step():
 
 
 def test_momentum_is_stable_where_plain_ssgd_diverges():
-    """The actual mechanism: momentum tolerates a step that plain SSGD cannot.
+    """Momentum still converges at a step where plain SSGD blows up.
 
-    Plain subgradient descent is capped by the curvature of the worst-conditioned
-    direction. Above that cap it oscillates and never improves on its starting
-    point. Momentum damps those oscillations and keeps converging, which is what
-    buys the orders-of-magnitude gap in the uncontrolled comparison above.
+    On this problem plain SSGD is stable up to a step of about 1.9.
     """
     data = make_sparse_regression(n=300, d=30, k=30, noise_std=0.0, condition_number=200.0, seed=11)
     loss = lambda m, Xb, yb: lasso_objective(m.weight, Xb, yb, 0.0, m.bias)  # noqa: E731
@@ -198,11 +187,7 @@ def test_momentum_is_stable_where_plain_ssgd_diverges():
 
 
 def test_objective_is_not_monotone(synth, lam, lasso_loss):
-    """The subgradient method is not a descent method -- f(w_k) genuinely rises.
-
-    If this ever passes trivially (perfectly monotone), the step size has become
-    so small the method is no longer stochastic subgradient descent.
-    """
+    """f(w_k) goes up on some steps, while the best value so far never does."""
     model = LinearModel(synth.X.shape[1])
     h = train(
         model,
@@ -218,7 +203,6 @@ def test_objective_is_not_monotone(synth, lam, lasso_loss):
 
     increases = sum(1 for a, b in zip(h.f, h.f[1:], strict=False) if b > a)
     assert increases > 0
-    # ...while the tracked best iterate is monotone by construction.
     assert all(b <= a for a, b in zip(h.f_best, h.f_best[1:], strict=False))
 
 

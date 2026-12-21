@@ -1,14 +1,12 @@
 """Stochastic subgradient descent, with and without momentum.
 
-Both are real ``torch.optim.Optimizer`` subclasses, so they carry proper state
-and interoperate with the rest of torch rather than being loop-local update rules.
+Both are ordinary ``torch.optim.Optimizer`` subclasses, so you can use them in any
+torch training loop.
 
-Step-size schedules matter more here than they do for smooth problems. For a
-non-smooth convex objective a *constant* step converges only to a neighbourhood
-of the optimum whose radius scales with the step; actual convergence requires
-``alpha_k -> 0`` with ``sum(alpha_k) = inf``. The ``inv_sqrt`` schedule
-(``alpha_0 / sqrt(k+1)``) gives the standard ``O(1/sqrt(k))`` rate and is the
-default for that reason.
+The step-size schedule matters a lot on non-smooth problems. A constant step only
+gets near the optimum and then hovers there. To converge, the steps must shrink to
+zero, but slowly enough that their sum is still infinite. The default,
+``alpha_0 / sqrt(k+1)``, does that and has the standard ``O(1/sqrt(k))`` rate.
 """
 
 from __future__ import annotations
@@ -52,15 +50,13 @@ class _ScheduledOptimizer(Optimizer):
 class SSGD(_ScheduledOptimizer):
     """Stochastic subgradient descent: ``w <- w - alpha_k * g_k``.
 
-    ``g_k`` is any subgradient of the objective at ``w_k`` -- for a differentiable
-    objective that is the gradient, and at a non-smooth point (``|w_i| = 0`` in
-    LASSO, or a ReLU kink) it is whatever element of the subdifferential autograd
-    selects.
+    ``g_k`` is a subgradient at ``w_k``. Where the objective is smooth, that is the
+    gradient. At a kink (``w_i = 0`` in LASSO, or a ReLU input of 0) it is the slope
+    autograd picks from the allowed range.
 
-    This is deliberately *not* a descent method: ``f(w_k)`` can and does increase
-    between iterations. Convergence guarantees apply to the running best iterate
-    ``min_{j<=k} f(w_j)`` or the averaged iterate, which is why
-    :class:`aomml.train.History` tracks those separately.
+    ``f(w_k)`` can go up from one step to the next, and that is normal. The theory is
+    about the best iterate so far or the average iterate, so
+    :class:`aomml.train.History` records those too.
     """
 
     def __init__(self, params, lr: float = 1e-2, schedule: str = "inv_sqrt") -> None:
@@ -87,7 +83,7 @@ class SSGD(_ScheduledOptimizer):
 class SSGDMomentum(_ScheduledOptimizer):
     """Stochastic subgradient descent with heavy-ball momentum.
 
-    Two formulations are provided because they are *not* equivalent here:
+    There are two ways to write it:
 
     ``variant="buffer"`` (default), the form torch itself uses::
 
@@ -98,15 +94,11 @@ class SSGDMomentum(_ScheduledOptimizer):
 
         w_{k+1} = w_k - alpha_k * g_k + beta * (w_k - w_{k-1})
 
-    Under a *constant* step size these coincide exactly: telescoping the buffer
-    form gives ``w_k - w_{k-1} = -alpha * v_k``, so ``-alpha*beta*v_k`` is
-    precisely ``beta*(w_k - w_{k-1})``. Under a *decaying* step size they come
-    apart, because the buffer form rescales the entire accumulated history by the
-    current ``alpha_k`` while the difference form leaves the previous displacement
-    at the scale it was taken with. Since decaying steps are exactly what
-    non-smooth convergence requires, the distinction is live for this project
-    rather than academic -- ``test_momentum_variants_agree_under_constant_step``
-    pins down where they agree, and E4 in the notebook shows where they diverge.
+    With a constant step the two are identical, because
+    ``w_k - w_{k-1} = -alpha * v_k``. With a shrinking step they differ: the buffer
+    form rescales all past gradients by the current ``alpha_k``, while the
+    difference form keeps the last move at its original size. The notebook plots
+    both right after E4.
     """
 
     def __init__(

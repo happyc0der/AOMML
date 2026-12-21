@@ -1,8 +1,7 @@
-"""Datasets: synthetic sparse regression, MNIST, and Boston housing.
+"""Datasets: synthetic sparse regression, MNIST, and California housing.
 
-The synthetic generator is the backbone of correctness checking -- it produces a
-known sparse ``w_true``, so support recovery and coefficient error are testable
-quantities rather than something inferred from the shape of a loss curve.
+The synthetic problems come with the true coefficients, so tests can compare a
+solution with the right answer instead of judging a loss curve by eye.
 """
 
 from __future__ import annotations
@@ -63,10 +62,9 @@ def make_sparse_regression(
 ) -> SparseRegressionData:
     """Generate ``y = X w_true + noise`` with exactly ``k`` non-zero coefficients.
 
-    ``condition_number > 1`` rescales the design's singular values geometrically
-    to produce an ill-conditioned problem -- this is what makes the momentum
-    comparison meaningful, since heavy-ball's advantage over plain subgradient
-    descent only shows up when the problem is poorly conditioned.
+    A ``condition_number`` above 1 spreads out the singular values of ``X``, which
+    makes the problem steep in some directions and nearly flat in others. That is
+    the kind of problem where momentum helps.
     """
     if k > d:
         raise ValueError(f"cannot place {k} non-zeros in {d} coefficients")
@@ -101,12 +99,9 @@ def train_test_split(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Shuffled train/test split, returning ``(X_train, X_test, y_train, y_test)``.
 
-    Slicing a dataset directly (``X[:n]`` / ``X[n:]``) is a trap whenever the rows
-    carry any order. California housing is stored in geographic order, so a slice
-    split shifts mean latitude from 35.25 to 37.14 between the two halves and
-    quietly evaluates on a different population than it trained on. Shuffling
-    with an explicit seed removes that failure mode without giving up
-    reproducibility.
+    Shuffling matters because rows often have an order. California housing is stored
+    by location, so cutting it in half without shuffling would train on one region
+    and test on another. The seed keeps the split reproducible.
     """
     if X.shape[0] != y.shape[0]:
         raise ValueError(f"X has {X.shape[0]} rows but y has {y.shape[0]}")
@@ -126,10 +121,8 @@ def train_test_split(
 def read_idx(path: str | Path) -> np.ndarray:
     """Read an IDX file into a numpy array.
 
-    Replaces the ``idx2numpy`` dependency the original notebook imported without
-    ever declaring it. The format is a 4-byte magic number (two zero bytes, a
-    dtype code, a dimension count) followed by big-endian int32 dimensions and
-    then the raw payload.
+    IDX is the format MNIST ships in: a 4-byte magic number (two zero bytes, a dtype
+    code, a dimension count), then big-endian int32 dimensions, then the raw values.
     """
     path = Path(path)
     raw = path.read_bytes()
@@ -164,9 +157,8 @@ def load_mnist(
 ) -> dict[str, torch.Tensor]:
     """Load MNIST from the committed IDX files.
 
-    Images are scaled to ``[0, 1]`` (the original notebook fed raw uint8 0-255,
-    which saturates a ReLU network) and labels are ``int64``, which is what
-    ``cross_entropy`` requires -- the original cast them to float32.
+    Images are scaled from 0-255 to ``[0, 1]``. Labels are ``int64``, the type
+    ``cross_entropy`` needs.
     """
     root = Path(root)
     files = {
@@ -194,16 +186,11 @@ BOSTON_URL = "http://lib.stat.cmu.edu/datasets/boston"
 
 
 def load_boston(*_args, **_kwargs):
-    """Deprecated and no longer loadable. Use :func:`load_california_housing`.
+    """Always raises. Use :func:`load_california_housing` instead.
 
-    The original notebook fetched Boston housing from lib.stat.cmu.edu at
-    runtime. That host now returns **HTTP 403**, so the original data-loading
-    cell cannot execute at all today -- which is precisely why a networked
-    dataset fetch does not belong in a reproducible project.
-
-    The dataset was also removed from scikit-learn in 1.2 because its ``B``
-    feature encodes a racist assumption about neighbourhood composition.
-    California housing is the canonical replacement for this regression task.
+    The project first used Boston housing. Its download address stopped working
+    (HTTP 403), and scikit-learn removed the dataset in version 1.2 because its
+    ``B`` feature encodes a racist assumption about neighbourhoods.
     """
     raise RuntimeError(
         f"Boston housing is unavailable: {BOSTON_URL} returns HTTP 403, and the "
@@ -218,15 +205,12 @@ def load_california_housing(
     n_samples: int | None = None,
     seed: int = 42,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
-    """Load California housing, caching to disk so reruns need no network.
+    """Load California housing from ``cache``, or download it through scikit-learn.
 
-    Replaces the original notebook's Boston fetch (see :func:`load_boston`).
-    Features span very different scales -- median income in the single digits
-    against population in the thousands -- so this is a real test of whether
-    standardisation is being applied; without it a single penalty ``lambda``
-    is meaningless across coordinates and the subgradient steps diverge.
-
-    ``n_samples`` optionally subsamples for faster experiments.
+    The repo already holds the cached copy, so this normally needs no network.
+    The features have very different scales (income in single digits, population in
+    the thousands), so scale them before training. ``n_samples`` picks a random
+    subset for faster experiments.
     """
     cache = Path(cache)
     if cache.exists():

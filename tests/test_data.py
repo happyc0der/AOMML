@@ -1,4 +1,4 @@
-"""Data loading, including the IDX reader that replaced idx2numpy."""
+"""Data loading, the MNIST file reader, and the train/test split."""
 
 import struct
 
@@ -10,11 +10,7 @@ from aomml.data import load_mnist, make_sparse_regression, read_idx
 
 
 def test_mnist_dtypes_and_ranges():
-    """Images scaled to [0,1] float, labels int64 in [0,9].
-
-    The original notebook cast labels to float32 (unusable by cross_entropy) and
-    fed raw uint8 0-255 images into the network (which saturates ReLU units).
-    """
+    """Images are floats in [0, 1]; labels are int64 in [0, 9]."""
     d = load_mnist()
 
     assert d["X_train"].dtype == torch.float32
@@ -93,9 +89,7 @@ def test_too_many_nonzeros_rejected():
 
 
 def test_load_boston_raises_with_explanation():
-    """Defect #6: the CMU host now returns HTTP 403, so the original notebook's
-    data cell cannot execute at all. The replacement must say so explicitly
-    rather than failing with an opaque urllib error."""
+    """The error must say why Boston housing is gone and what to use instead."""
     from aomml.data import load_boston
 
     with pytest.raises(RuntimeError, match="403"):

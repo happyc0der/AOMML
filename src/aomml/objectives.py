@@ -1,9 +1,8 @@
 """The LASSO objective and its analytic subgradient.
 
-``lasso_objective`` is what training actually optimises (through autograd).
-``analytic_lasso_subgradient`` is a closed-form reference used *only* by the
-test suite -- asserting the two agree is what makes "is this implemented
-correctly" a question with a real answer.
+Training uses ``lasso_objective`` and lets autograd differentiate it. The other two
+functions are only for checking: one is the subgradient worked out by hand, the
+other tests whether a given vector is a valid subgradient.
 """
 
 from __future__ import annotations
@@ -14,11 +13,10 @@ __all__ = ["lasso_objective", "analytic_lasso_subgradient", "is_valid_subgradien
 
 
 def _check_shapes(w: torch.Tensor, X: torch.Tensor, y: torch.Tensor) -> None:
-    """Reject the shapes that silently produce wrong answers.
+    """Reject shapes that would give a wrong loss without an error.
 
-    A ``y`` of shape ``(n, 1)`` against a residual of shape ``(n,)`` broadcasts
-    to an ``n x n`` matrix and yields a plausible-looking but meaningless loss.
-    That failure is silent, so it is worth an explicit guard.
+    A ``y`` of shape ``(n, 1)`` minus a prediction of shape ``(n,)`` broadcasts to
+    an ``n x n`` matrix, and the loss still looks plausible.
     """
     if w.ndim != 1:
         raise ValueError(f"w must be 1-D, got shape {tuple(w.shape)}")
@@ -44,13 +42,11 @@ def lasso_objective(
 ) -> torch.Tensor:
     """``f(w) = (1/2n)||Xw + b - y||^2 + lam * ||w||_1``.
 
-    The intercept ``b`` is deliberately *not* penalised. The original notebook
-    had no intercept at all, which forces the response's mean into the penalised
-    coefficients and biases the whole solution toward zero.
+    The intercept ``b`` is not penalised, so the average of ``y`` does not get
+    shrunk along with the coefficients.
 
-    The L1 term is non-smooth at zero; torch's ``abs`` backward returns
-    ``sign(0) = 0``, which is a valid element of the subdifferential ``[-1, 1]``.
-    ``is_valid_subgradient`` below pins that behaviour down rather than trusting it.
+    ``||w||_1`` has a kink at zero. There torch uses a slope of 0, which is one of
+    the allowed choices in ``[-1, 1]``.
     """
     _check_shapes(w, X, y)
     pred = X @ w if b is None else X @ w + b
@@ -66,9 +62,9 @@ def analytic_lasso_subgradient(
     lam: float,
     b: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Closed-form subgradient of :func:`lasso_objective`. Test oracle only.
+    """Hand-derived subgradient of :func:`lasso_objective`, for checking autograd.
 
-    Uses the ``sign(0) = 0`` selection from the subdifferential, matching torch.
+    Uses ``sign(0) = 0``, the same choice torch makes.
     """
     _check_shapes(w, X, y)
     n = X.shape[0]
@@ -85,16 +81,16 @@ def is_valid_subgradient(
     y: torch.Tensor,
     lam: float,
     atol: float = 1e-8,
+    b: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Per-coordinate check that ``g`` lies in the subdifferential at ``w``.
+    """Check, one coordinate at a time, that ``g`` is a valid subgradient at ``w``.
 
-    Where ``w_i != 0`` the objective is differentiable and the gradient is
-    determined exactly. Where ``w_i == 0`` any value within ``lam`` of the smooth
-    part's gradient is admissible, so we check membership in that interval
-    rather than equality.
+    Where ``w_i != 0`` there is only one right value. Where ``w_i == 0`` anything
+    within ``lam`` of the smooth part's gradient is allowed.
     """
     n = X.shape[0]
-    smooth = X.T @ (X @ w - y) / n
+    residual = (X @ w if b is None else X @ w + b) - y
+    smooth = X.T @ residual / n
     on_zero = w == 0
     exact = smooth + lam * torch.sign(w)
     return torch.where(

@@ -129,10 +129,7 @@ def test_zero_beta_reduces_to_plain_ssgd():
 
 
 def test_nesterov_matches_intended_recurrence():
-    """Nesterov looks one momentum step ahead: d = g + beta*v_{k+1}.
-
-    This path shipped untested; the recurrence is pinned here explicitly.
-    """
+    """Nesterov looks one momentum step ahead: d = g + beta*v_{k+1}."""
     p = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
     opt = SSGDMomentum([p], lr=0.1, beta=0.9, schedule="constant", nesterov=True)
     v = w = 0.0

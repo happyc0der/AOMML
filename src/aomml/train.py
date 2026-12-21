@@ -1,11 +1,8 @@
 """Training loop and history tracking for the subgradient methods.
 
-The subgradient method is *not* a descent method: ``f(w_k)`` is non-monotone and
-routinely increases from one iteration to the next. The convergence theory is
-stated for the running best iterate ``min_{j<=k} f(w_j)`` and for the averaged
-(Polyak) iterate, so :class:`History` records all three. Plotting the raw
-iterate alone and concluding the optimiser is broken is the standard mistake
-this separation exists to prevent.
+The objective can go up between steps even when training is going well, so
+:class:`History` records three values: the current iterate, the best so far, and the
+average of all iterates (the Polyak average).
 """
 
 from __future__ import annotations
@@ -44,8 +41,7 @@ class History:
     def steps_to_reach(self, target: float, use_best: bool = True) -> int | None:
         """First recorded step at which the objective drops to ``target``.
 
-        Returns ``None`` if the run never got there -- which is itself the
-        finding in the constant-step-size experiment.
+        Returns ``None`` if the run never got there.
         """
         series = self.f_best if use_best else self.f
         for s, value in zip(self.step, series, strict=True):
@@ -101,14 +97,12 @@ def train(
 ) -> History:
     """Run stochastic subgradient descent and record its trajectory.
 
-    ``loss_fn`` is the mini-batch objective that gets differentiated;
-    ``full_objective`` is the full-dataset value recorded for the convergence
-    plots (defaulting to ``loss_fn`` over all of ``X``). Keeping them separate
-    matters: the stochastic estimate is what we descend on, but the full
-    objective is what convergence is measured against.
+    ``loss_fn`` is computed on each mini-batch and differentiated. ``full_objective``
+    is the value recorded every ``eval_every`` steps; by default it is ``loss_fn``
+    over all of ``X``.
 
-    Batch shuffling uses a dedicated generator seeded from ``seed``, so runs are
-    reproducible independently of global RNG state.
+    Batches are shuffled with their own generator, seeded from ``seed``, so a run
+    does not depend on the global random state.
     """
     if X.shape[0] != y.shape[0]:
         raise ValueError(f"X has {X.shape[0]} rows but y has {y.shape[0]}")

@@ -33,6 +33,16 @@ def test_l1_subgradient_valid_at_zero(synth, lam):
     assert is_valid_subgradient(g, w.detach(), synth.X, synth.y, lam).all()
 
 
+def test_subgradient_check_accounts_for_the_intercept(synth, lam):
+    w = torch.randn(synth.X.shape[1], dtype=torch.float64)
+    w[:3] = 0.0
+    b = torch.tensor(5.0, dtype=torch.float64)
+    g, _ = analytic_lasso_subgradient(w, synth.X, synth.y, lam, b)
+
+    assert is_valid_subgradient(g, w, synth.X, synth.y, lam, b=b).all()
+    assert not is_valid_subgradient(g + 2 * lam, w, synth.X, synth.y, lam, b=b).any()
+
+
 def test_objective_value_matches_definition(synth, lam):
     w = torch.randn(synth.X.shape[1], dtype=torch.float64)
     n = synth.X.shape[0]
@@ -41,14 +51,12 @@ def test_objective_value_matches_definition(synth, lam):
 
 
 def test_intercept_is_not_penalised(synth, lam):
-    """A large intercept must not inflate the L1 term."""
-    w = torch.zeros(synth.X.shape[1], dtype=torch.float64)
-    small = lasso_objective(w, synth.X, synth.y, lam, torch.tensor(0.0, dtype=torch.float64))
-    large = lasso_objective(w, synth.X, synth.y, lam, torch.tensor(5.0, dtype=torch.float64))
-    penalty = lam * w.abs().sum()
-    assert penalty == 0
-    # Both differ only through the quadratic term, never the penalty.
-    assert small != large
+    """A large intercept must change only the squared error, never the L1 term."""
+    w = torch.randn(synth.X.shape[1], dtype=torch.float64)
+    b = torch.tensor(5.0, dtype=torch.float64)
+    n = synth.X.shape[0]
+    expected = 0.5 / n * ((synth.X @ w + b - synth.y) ** 2).sum() + lam * w.abs().sum()
+    assert torch.isclose(lasso_objective(w, synth.X, synth.y, lam, b), expected, atol=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -56,8 +64,7 @@ def test_intercept_is_not_penalised(synth, lam):
     ["y_2d", "w_2d", "mismatched_features", "mismatched_rows"],
 )
 def test_shape_guards_reject_silent_broadcasting(synth, lam, bad):
-    """An (n, 1) target broadcasts a residual into an n x n matrix and yields a
-    plausible but meaningless loss. That must raise, not compute."""
+    """An (n, 1) target would broadcast to an n x n matrix, so it must raise."""
     w, X, y = torch.zeros(50, dtype=torch.float64), synth.X, synth.y
     if bad == "y_2d":
         y = y.unsqueeze(1)

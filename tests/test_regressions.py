@@ -1,8 +1,4 @@
-"""Guards against the specific defects found in the original notebook.
-
-Each test here maps to a numbered defect in the project plan, so a regression
-reintroduces a failing test rather than a silent behaviour change.
-"""
+"""Device choice, seeding, scaling, and repeatable training runs."""
 
 import ast
 from pathlib import Path
@@ -21,11 +17,7 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "aomml"
 
 
 def test_no_hardcoded_cuda_calls():
-    """Defect #1: `.cuda()` hardcoded, a hard crash on any non-NVIDIA machine.
-
-    Parsed from the syntax tree rather than grepped, so prose in docstrings that
-    *describes* the defect does not trip the guard that forbids it.
-    """
+    """A hardcoded `.cuda()` call crashes on any machine without an NVIDIA GPU."""
     offenders = []
     for path in SRC.glob("*.py"):
         tree = ast.parse(path.read_text())
@@ -40,22 +32,18 @@ def test_no_hardcoded_cuda_calls():
 
 
 def test_device_selection_returns_usable_device():
-    """Defect #2: the original computed `device` and then ignored it."""
     dev = get_device(dtype=torch.float32)
     assert dev.type in {"cpu", "mps"}
     torch.zeros(2, device=dev)  # must not raise
 
 
 def test_float64_never_routed_to_mps():
-    """MPS has no float64 kernels; silently downcasting would break the
-    tolerance of the scikit-learn comparison tests."""
+    """MPS cannot do float64, which the scikit-learn comparison needs."""
     assert get_device(prefer="auto", dtype=torch.float64).type == "cpu"
     assert get_device(prefer="mps", dtype=torch.float64).type == "cpu"
 
 
 def test_seed_everything_makes_torch_reproducible():
-    """Defect #3: torch was never seeded, so network init was not reproducible
-    despite the notebook's cell claiming to set seeds for reproducibility."""
     seed_everything(7)
     a = ReLUMLP((10, 8, 3)).net[0].weight.detach().clone()
     seed_everything(7)
@@ -68,9 +56,6 @@ def test_seed_everything_makes_torch_reproducible():
 
 
 def test_standardizer_refuses_transform_before_fit():
-    """Defect #4: no scaling at all. The guard makes leakage impossible to
-    introduce by accident, since test data cannot be transformed by its own
-    statistics without an explicit fit."""
     with pytest.raises(RuntimeError, match="before fit"):
         Standardizer().transform(torch.randn(4, 3))
 
@@ -102,7 +87,6 @@ def test_standardizer_rejects_wrong_feature_count():
 
 
 def test_training_is_deterministic():
-    """Same seed, same trajectory -- twice."""
     data = make_sparse_regression(n=120, d=20, k=3, seed=9)
     loss = lambda m, Xb, yb: lasso_objective(m.weight, Xb, yb, 0.02, m.bias)  # noqa: E731
 
